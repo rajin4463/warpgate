@@ -356,12 +356,11 @@
         if (specialKey) {
             return specialKey
         }
-        if (
-            e.key.startsWith('F') &&
-            e.key.length <= 3 &&
-            !Number.isNaN(Number(e.key.slice(1)))
-        ) {
-            return 0xffbe + (Number(e.key.slice(1)) - 1) // F1 = 0xffbe
+        // Only F1..F24. A bare capital "F" (Shift+F, Caps Lock) must not match:
+        // Number('') is 0, which used to send 0xffbd (KP_Equal) and typed "=".
+        const fnKey = /^F([1-9]|1[0-9]|2[0-4])$/.exec(e.key)
+        if (fnKey) {
+            return 0xffbe + (Number(fnKey[1]) - 1) // F1 = 0xffbe
         }
         if (e.key.length === 1) {
             // Latin-1 / ASCII keysyms equal the code point

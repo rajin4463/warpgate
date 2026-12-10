@@ -469,49 +469,59 @@ pub async fn run_stream_loop<S, M, Fut>(
 {
     let (mut sink, mut stream) = socket.split();
 
-    let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    keepalive.tick().await; // consume the immediate first tick
+    // Outbound frames and inbound input run side by side. Reading input only between
+    // outbound batches meant that, when the viewer or its link couldn't keep up with a
+    // fast-changing screen, the loop sat for seconds in `feed`/`flush` and then handled a
+    // single input message per round, so clicks and keys queued behind pointer moves and
+    // never reached the target.
+    let writer = async {
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await; // consume the immediate first tick
 
-    loop {
-        let notified = session.wait_buffer();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+        loop {
+            let notified = session.wait_buffer();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
-        // flush entire outbound buffer before reading inputs
-        let mut closed = false;
-        let batch = session.drain_buffer().await;
-        let had_messages = !batch.is_empty();
-        for msg in batch {
-            if sink.feed(encode(&msg)).await.is_err() {
-                closed = true;
-                break;
-            }
-        }
-        if !closed && had_messages && sink.flush().await.is_err() {
-            closed = true;
-        }
-        if closed || session.is_dead() {
-            break;
-        }
-
-        tokio::select! {
-            () = notified.as_mut() => {}
-
-            maybe_msg = stream.next() => {
-                match maybe_msg {
-                    Some(Ok(Message::Text(text))) => decode_and_handle(text).await,
-                    Some(Ok(Message::Close(_))) | None => break,
-                    _ => {}
+            let batch = session.drain_buffer().await;
+            let had_messages = !batch.is_empty();
+            for msg in batch {
+                if sink.feed(encode(&msg)).await.is_err() {
+                    return;
                 }
             }
+            if had_messages && sink.flush().await.is_err() {
+                return;
+            }
+            if session.is_dead() {
+                return;
+            }
 
-            _ = keepalive.tick() => {
-                if sink.send(Message::Ping(vec![])).await.is_err() {
-                    break;
+            tokio::select! {
+                () = notified.as_mut() => {}
+                _ = keepalive.tick() => {
+                    if sink.send(Message::Ping(vec![])).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
+    };
+
+    let reader = async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Text(text))) => decode_and_handle(text).await,
+                Some(Ok(Message::Close(_))) | None => return,
+                _ => {}
+            }
+        }
+    };
+
+    tokio::select! {
+        () = writer => {}
+        () = reader => {}
     }
 
     session.start_disconnect_timer(registry).await;
